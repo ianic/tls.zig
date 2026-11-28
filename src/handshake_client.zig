@@ -142,8 +142,8 @@ pub const Options = struct {
         allocator: std.mem.Allocator,
         now: Io.Timestamp,
         hash_tag: CipherSuite.HashTag = .sha256,
-        tickets: std.ArrayListUnmanaged(Ticket) = .empty,
-        secrets: std.ArrayListUnmanaged([]const u8) = .empty,
+        tickets: std.ArrayList(Ticket) = .empty,
+        secrets: std.ArrayList([]const u8) = .empty,
         used_tickets: usize = 0,
 
         pub fn init(allocator: mem.Allocator, now: Io.Timestamp) Self {
