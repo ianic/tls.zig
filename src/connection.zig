@@ -263,7 +263,7 @@ pub const Connection = struct {
                             // this record is handled read next
                             continue;
                         },
-                        else => {},
+                        else => return error.TlsUnexpectedMessage,
                     }
                 },
                 .alert => {
