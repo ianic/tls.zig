@@ -317,7 +317,7 @@ pub const CertificateParser = struct {
     pub_key_buf: [1038]u8 = undefined,
     pub_key: []const u8 = undefined,
 
-    signature_scheme: proto.SignatureScheme = @enumFromInt(0),
+    signature_scheme: proto.SignatureScheme = @fromBackingInt(@intCast(0)),
     signature_buf: [1024]u8 = undefined,
     signature: []const u8 = undefined,
 
@@ -332,9 +332,11 @@ pub const CertificateParser = struct {
             if (request_context != 0) return error.TlsIllegalParameter;
         }
 
-        var trust_chain_established = false;
-        var last_cert: ?Certificate.Parsed = null;
+        // All certificates must fit into single record (in currenti mplementation),
+        // so 128 should be enough space for certificates from one tils record.
+        var certificates_buf: [128][]const u8 = undefined;
         const certs_len = try d.decode(u24);
+        var certs_count: usize = 0;
         const start_idx = d.idx;
         while (d.idx - start_idx < certs_len) {
             const crt_len = try d.decode(u24);
@@ -343,40 +345,75 @@ pub const CertificateParser = struct {
                 // certificate extensions present in tls 1.3
                 try d.skip(try d.decode(u16));
             }
-            if (trust_chain_established)
-                continue;
-
-            const subject = try (Certificate{ .buffer = crt, .index = 0 }).parse();
-            if (last_cert) |pc| {
-                if (pc.verify(subject, h.now_sec)) {
-                    last_cert = subject;
-                } else |err| switch (err) {
-                    error.CertificateIssuerMismatch => {
-                        // skip certificate which is not part of the chain
-                        continue;
-                    },
-                    else => return err,
-                }
-            } else { // first certificate
-                if (!h.skip_verify and h.host.len > 0) {
-                    try subject.verifyHostName(h.host);
-                }
-                h.pub_key = try dupe(&h.pub_key_buf, subject.pubKey());
-                h.pub_key_algo = subject.pub_key_algo;
-                last_cert = subject;
-            }
-            if (!h.skip_verify) {
-                if (h.root_ca.verify(last_cert.?, h.now_sec)) |_| {
-                    trust_chain_established = true;
-                } else |err| switch (err) {
-                    error.CertificateIssuerNotFound => {},
-                    else => return err,
-                }
-            }
+            if (certs_count >= certificates_buf.len) return error.TlsDecodeError;
+            certificates_buf[certs_count] = crt;
+            certs_count += 1;
         }
-        if (!h.skip_verify and !trust_chain_established) {
+        if (certs_count == 0) {
+            if (h.skip_verify) return;
             return error.CertificateIssuerNotFound;
         }
+
+        const certificates = certificates_buf[0..certs_count];
+        const target = try (Certificate{ .buffer = certificates[0], .index = 0 }).parse();
+        if (!h.skip_verify and h.host.len > 0) {
+            try target.verifyHostName(h.host);
+        }
+        h.pub_key = try dupe(&h.pub_key_buf, target.pubKey());
+        h.pub_key_algo = target.pub_key_algo;
+
+        var flags: [certificates_buf.len]PathFlags = @splat(.{});
+        if (!h.skip_verify) {
+            flags[0].in_path = true;
+            try h.findPath(certificates, target, 0, flags[0..certs_count]);
+        }
+    }
+
+    const PathFlags = packed struct {
+        // in the currently exploring path
+        in_path: bool = false,
+        // don't test if this an anchor any more
+        not_anchor: bool = false,
+        // failed to parse this certificate, skip
+        unparsable: bool = false,
+        _: u5 = 0,
+    };
+
+    // Find path through certificates from target to the anchor (trusted by some root ca).
+    // Ref: https://medium.com/@sleevi_/path-building-vs-path-verifying-the-chain-of-pain-9fbab861d7d6
+    //      https://github.com/Netflix/bettertls
+    fn findPath(
+        h: *CertificateParser,
+        certificates: [][]const u8,
+        current: Certificate.Parsed,
+        current_idx: usize,
+        flags: []PathFlags,
+    ) !void {
+        if (!flags[current_idx].not_anchor) {
+            if (h.root_ca.verify(current, h.now_sec)) |_| {
+                return; // we reached anchor, path completed
+            } else |_| {
+                flags[current_idx].not_anchor = true;
+            }
+        }
+
+        for (certificates[1..], 1..) |buf, idx| {
+            const flag = &flags[idx];
+            if (flag.in_path or flag.unparsable) continue;
+            const intermediate = (Certificate{ .buffer = buf, .index = 0 }).parse() catch {
+                flag.unparsable = true;
+                continue;
+            };
+            if (current.verify(intermediate, h.now_sec)) {
+                flag.in_path = true;
+                h.findPath(certificates, intermediate, idx, flags) catch {
+                    flag.in_path = false;
+                    continue;
+                };
+                return; // path found
+            } else |_| continue;
+        }
+        return error.CertificateIssuerNotFound;
     }
 
     pub fn parseCertificateVerify(h: *CertificateParser, d: *record.Decoder) !void {
@@ -677,4 +714,131 @@ test "CertificateBuilder.makeCertificateVerify rsa" {
     const Pss = rsa.Pss(crypto.hash.sha2.Sha256);
     const sig = Pss.Signature{ .bytes = signature };
     try sig.verify(transcript.serverCertificateVerify(), pk.key.rsa.public, null);
+}
+
+test "bettertls test cases" {
+    const base64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    const now_sec = 1797678345;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const print_results = false;
+
+    const TestCase = struct {
+        // `id` is used in the export format; `testId` is what `get-test` prints.
+        // Accept either so the same binary works for both schemas.
+        id: ?u32 = null,
+        testId: ?u32 = null,
+
+        // `expected` is the export field; `expectedResult` is the get-test field.
+        expected: ?[]const u8 = null,
+        expectedResult: ?[]const u8 = null,
+
+        // Always present in pathbuilding cases, base64 DER, leaf-first.
+        certificates: [][]const u8,
+
+        requiredFeatures: [][]const u8 = &.{},
+
+        fn number(self: @This()) u32 {
+            return self.id orelse self.testId orelse 0;
+        }
+        fn result(self: @This()) []const u8 {
+            return self.expected orelse self.expectedResult orelse "?";
+        }
+    };
+
+    const Suite = struct {
+        testCases: []TestCase,
+    };
+
+    const TestsJson = struct {
+        trustRoot: []const u8,
+        suites: struct {
+            pathbuilding: ?Suite = null,
+        },
+    };
+
+    const json_data = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "src/testdata/bettertls_tests.json",
+        gpa,
+        .limited(100 * 1024 * 1024),
+    );
+    defer gpa.free(json_data);
+    const tests = try std.json.parseFromSlice(TestsJson, gpa, json_data, .{
+        .ignore_unknown_fields = true,
+    });
+    defer tests.deinit();
+
+    var root_ca: Certificate.Bundle = .empty;
+    defer root_ca.deinit(gpa);
+    {
+        const encoded_cert = tests.value.trustRoot;
+        const decoded_start: u32 = @intCast(root_ca.bytes.items.len);
+        const decoded_size_upper_bound = encoded_cert.len / 4 * 3;
+        try root_ca.bytes.ensureUnusedCapacity(gpa, decoded_size_upper_bound);
+        const dest_buf = root_ca.bytes.allocatedSlice()[decoded_start..];
+        root_ca.bytes.items.len += try base64.decode(dest_buf, encoded_cert);
+        try root_ca.parseCert(gpa, decoded_start, now_sec);
+    }
+
+    const supported_features = [_][]const u8{
+        "BRANCHING",
+        "INVALID_REASON_EXPIRED",
+        "INVALID_REASON_DEPRECATED_CRYPTO",
+    };
+
+    // for each pathbuilding test case
+    for (tests.value.suites.pathbuilding.?.testCases) |tc| {
+        const test_id = tc.number();
+        const expected = std.mem.eql(u8, tc.result(), "ACCEPT");
+
+        var supported: bool = true;
+        for (tc.requiredFeatures) |rf| {
+            supported = supported and brk: {
+                for (supported_features) |sf| {
+                    if (std.mem.eql(u8, rf, sf)) break :brk true;
+                }
+                break :brk false;
+            };
+        }
+        if (!supported) {
+            if (print_results) {
+                std.debug.print("{} skip ", .{test_id});
+                for (tc.requiredFeatures) |rf| outer: {
+                    for (supported_features) |sf| {
+                        if (std.mem.eql(u8, rf, sf)) break :outer;
+                    }
+                    std.debug.print("{s} ", .{rf});
+                }
+                std.debug.print("\n", .{});
+            }
+            continue;
+        }
+
+        var cert_buffer: [4096 * 16]u8 = undefined;
+        var w = std.Io.Writer.fixed(&cert_buffer);
+        try w.writeInt(u24, 0, .big);
+        for (tc.certificates) |buf| {
+            const len = try base64.decode(w.unusedCapacitySlice()[3..], buf);
+            try w.writeInt(u24, @intCast(len), .big);
+            w.advance(len);
+        }
+        const certs_len = w.buffered().len;
+        w = std.Io.Writer.fixed(&cert_buffer);
+        try w.writeInt(u24, @intCast(certs_len - 3), .big);
+
+        var d: record.Decoder = .init(.handshake, cert_buffer[0..certs_len]);
+        var parser: CertificateParser = .{
+            .root_ca = root_ca,
+            .host = "localhost",
+            .now_sec = now_sec,
+        };
+        const actual = if (parser.parseCertificate(&d, .tls_1_2)) |_| true else |_| false;
+        if (print_results) {
+            std.debug.print("{} {}", .{ test_id, expected == actual });
+            if (actual != expected) std.debug.print(" FAILED", .{});
+            std.debug.print("\n", .{});
+        }
+        try testing.expect(actual == expected);
+    }
 }
