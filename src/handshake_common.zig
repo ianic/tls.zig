@@ -407,11 +407,10 @@ pub const CertificateParser = struct {
                 flag.invalid = true;
                 continue;
             };
-            const ext = try h.getExtensions(intermediate);
-            if (!ext.is_ca or !ext.key_usage.cert_sign or !ext.name_constraints) {
+            h.verifyExtensions(intermediate) catch {
                 flag.invalid = true;
                 continue;
-            }
+            };
 
             if (current.verify(intermediate, h.now_sec)) {
                 flag.in_path = true;
@@ -425,18 +424,31 @@ pub const CertificateParser = struct {
         return error.CertificateIssuerNotFound;
     }
 
-    const Extensions = struct {
-        is_ca: bool = false,
-        key_usage: packed struct {
-            _r1: u2 = 0,
-            cert_sign: bool = false,
-            _r2: u5 = 0,
-        } = .{},
-        name_constraints: bool = true, // valid or missing name constraints
-    };
+    fn verifyExtensions(h: *CertificateParser, parsed: Certificate.Parsed) !void {
+        const VerifyResult = struct {
+            is_ca: bool = false,
+            key_usage: packed struct {
+                _r1: u2 = 0,
+                cert_sign: bool = false,
+                _r2: u5 = 0,
+            } = .{},
+            name_constraints: struct {
+                // null if there is is no name constraints
+                permitted: ?usize = null, // hostname must match at least one of permitted constraints
+                excluded: ?usize = null, // and must not match any excluded
+            } = .{},
+            // null if there is no extended key usage
+            ext_key_usage: ?bool = null,
 
-    fn getExtensions(h: *CertificateParser, parsed: Certificate.Parsed) !Extensions {
-        var ret: Extensions = .{};
+            fn valid(result: @This()) bool {
+                return result.is_ca and
+                    result.key_usage.cert_sign and
+                    (result.name_constraints.permitted == null or result.name_constraints.permitted.? > 0) and
+                    (result.name_constraints.excluded == null or result.name_constraints.excluded.? == 0) and
+                    (result.ext_key_usage == null or result.ext_key_usage.?);
+            }
+        };
+        var result: VerifyResult = .{};
 
         const der = Certificate.der;
         const cert_bytes = parsed.certificate.buffer[parsed.certificate.index..];
@@ -450,47 +462,46 @@ pub const CertificateParser = struct {
                 ext_i = extension.slice.end;
                 const oid_elem = try der.Element.parse(cert_bytes, extension.slice.start);
 
-                const is_name_constrainst_extension = mem.eql(u8, cert_bytes[oid_elem.slice.start..oid_elem.slice.end], &.{ 0x55, 0x1D, 0x1E });
-                if (is_name_constrainst_extension) {
-                    const critical_elem = try der.Element.parse(cert_bytes, oid_elem.slice.end);
-                    const ext_bytes_elem = if (critical_elem.identifier.tag != .boolean)
-                        critical_elem
-                    else
-                        try der.Element.parse(cert_bytes, critical_elem.slice.end);
-                    if (ext_bytes_elem.identifier.tag == .octetstring) {
-                        const name_constraints = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
-                        var permitted_count: ?usize = null; // null if there is is no permitted subtree
-                        if (name_constraints.identifier.tag == .sequence) {
-                            var nc_i = name_constraints.slice.start;
-                            while (nc_i < name_constraints.slice.end) {
-                                const subtrees = try der.Element.parse(cert_bytes, nc_i);
-                                nc_i = subtrees.slice.end;
-                                const match = h.matchHostName(cert_bytes, subtrees.slice);
-                                switch (@backingInt(subtrees.identifier)) {
-                                    // permitted subtree
-                                    0xa0 => {
-                                        permitted_count = permitted_count orelse 0;
-                                        if (match) permitted_count = permitted_count.? + 1;
-                                    },
-                                    // excluded subtree
-                                    0xa1 => {
-                                        // must not match any excluded
-                                        if (match) ret.name_constraints = false;
-                                    },
-                                    else => {},
+                const ext_id = Certificate.parseExtensionId(cert_bytes, oid_elem) catch |err| switch (err) {
+                    error.CertificateHasUnrecognizedObjectId => {
+                        // name constraint is missing in Certificate.ExtensionId
+                        const is_name_constrainst_extension = mem.eql(u8, cert_bytes[oid_elem.slice.start..oid_elem.slice.end], &.{ 0x55, 0x1D, 0x1E });
+                        if (is_name_constrainst_extension) {
+                            const critical_elem = try der.Element.parse(cert_bytes, oid_elem.slice.end);
+                            const ext_bytes_elem = if (critical_elem.identifier.tag != .boolean)
+                                critical_elem
+                            else
+                                try der.Element.parse(cert_bytes, critical_elem.slice.end);
+                            if (ext_bytes_elem.identifier.tag == .octetstring) {
+                                const name_constraints = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+                                if (name_constraints.identifier.tag == .sequence) {
+                                    var nc_i = name_constraints.slice.start;
+                                    while (nc_i < name_constraints.slice.end) {
+                                        const subtrees = try der.Element.parse(cert_bytes, nc_i);
+                                        nc_i = subtrees.slice.end;
+                                        const match = h.matchHostName(cert_bytes, subtrees.slice);
+                                        switch (@backingInt(subtrees.identifier)) {
+                                            // permitted subtree
+                                            0xa0 => {
+                                                result.name_constraints.permitted = result.name_constraints.permitted orelse 0;
+                                                if (match)
+                                                    result.name_constraints.permitted = result.name_constraints.permitted.? + 1;
+                                            },
+                                            // excluded subtree
+                                            0xa1 => {
+                                                // must not match any excluded
+                                                if (match) {
+                                                    result.name_constraints.excluded = (result.name_constraints.permitted orelse 0) + 1;
+                                                }
+                                            },
+                                            else => {},
+                                        }
+                                    }
                                 }
                             }
                         }
-                        if (permitted_count) |pc| {
-                            // hostname must match at least one of permitted
-                            if (pc == 0) ret.name_constraints = false;
-                        }
-                    }
-                    continue;
-                }
-
-                const ext_id = Certificate.parseExtensionId(cert_bytes, oid_elem) catch |err| switch (err) {
-                    error.CertificateHasUnrecognizedObjectId => continue,
+                        continue;
+                    },
                     else => |e| return e,
                 };
                 const critical_elem = try der.Element.parse(cert_bytes, oid_elem.slice.end);
@@ -505,7 +516,7 @@ pub const CertificateParser = struct {
                             if (bc.identifier.tag == .sequence) {
                                 const val = try der.Element.parse(cert_bytes, bc.slice.start);
                                 if (val.identifier.tag == .boolean and val.slice.end - val.slice.start == 1) {
-                                    ret.is_ca = cert_bytes[val.slice.start..val.slice.end][0] == 0xff;
+                                    result.is_ca = cert_bytes[val.slice.start..val.slice.end][0] == 0xff;
                                 }
                             }
                         }
@@ -514,16 +525,34 @@ pub const CertificateParser = struct {
                         if (ext_bytes_elem.identifier.tag == .octetstring) {
                             const ku = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
                             if (ku.identifier.tag == .bitstring and ku.slice.end - ku.slice.start == 2) {
-                                ret.key_usage = @bitCast(cert_bytes[ku.slice.start..][1]);
+                                result.key_usage = @bitCast(cert_bytes[ku.slice.start..][1]);
                             }
                         }
                     },
-                    // .ext_key_usage => {},
+                    .ext_key_usage => {
+                        // If key usage extension is not empty it must include server_auth purpose
+                        if (ext_bytes_elem.identifier.tag == .octetstring) {
+                            const key_purpose_ids = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+                            if (key_purpose_ids.identifier.tag == .sequence) {
+                                var kp_i = key_purpose_ids.slice.start;
+                                while (kp_i < key_purpose_ids.slice.end) {
+                                    const key_purpose_id = try der.Element.parse(cert_bytes, kp_i);
+                                    kp_i = key_purpose_id.slice.end;
+                                    if (key_purpose_id.identifier.tag == .object_identifier) {
+                                        const key_purpose = KeyPurpose.parse(cert_bytes, key_purpose_id);
+                                        result.ext_key_usage = result.ext_key_usage orelse false;
+                                        if (key_purpose == .server_auth) result.ext_key_usage = true;
+                                    }
+                                }
+                            }
+                        }
+                    },
                     else => continue,
                 }
             }
         }
-        return ret;
+
+        if (!result.valid()) return error.InvalidExtension;
     }
 
     fn matchHostName(h: *CertificateParser, buffer: []const u8, alt_names: Certificate.der.Element.Slice) bool {
@@ -916,7 +945,7 @@ test "bettertls test cases" {
         "INVALID_REASON_NOT_A_CA",
         "INVALID_REASON_MISSING_BASIC_CONSTRAINTS",
         "INVALID_REASON_NAME_CONSTRAINTS",
-        //"INVALID_REASON_BAD_EKU",
+        "INVALID_REASON_BAD_EKU",
     };
 
     // for each pathbuilding test case
@@ -924,7 +953,7 @@ test "bettertls test cases" {
         const test_id = tc.number();
         const expected = std.mem.eql(u8, tc.result(), "ACCEPT");
 
-        //if (test_id != 4) continue;
+        // if (test_id != 5) continue;
 
         var supported: bool = true;
         for (tc.requiredFeatures) |rf| {
@@ -976,3 +1005,30 @@ test "bettertls test cases" {
         try testing.expect(actual == expected);
     }
 }
+
+pub const KeyPurpose = enum {
+    server_auth,
+    client_auth,
+    code_signing,
+    email_protection,
+    time_stamping,
+    ocsp_signing,
+    any,
+    unknown,
+
+    pub const map = std.StaticStringMap(KeyPurpose).initComptime(.{
+        .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 }, .server_auth },
+        .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }, .client_auth },
+        .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 }, .code_signing },
+        .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04 }, .email_protection },
+        .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 }, .time_stamping },
+        .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 }, .ocsp_signing },
+        .{ &.{ 0x55, 0x1d, 0x25, 0x00 }, .any },
+    });
+
+    fn parse(bytes: []const u8, element: Certificate.der.Element) KeyPurpose {
+        assert(element.identifier.tag == .object_identifier);
+        const oid_bytes = bytes[element.slice.start..element.slice.end];
+        return KeyPurpose.map.get(oid_bytes) orelse return .unknown;
+    }
+};
