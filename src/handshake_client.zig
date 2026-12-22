@@ -690,7 +690,7 @@ pub const Handshake = struct {
                         const handshake_type = try d.decode(proto.Handshake);
                         const length = try d.decode(u24);
 
-                        if (length > max_cleartext_len)
+                        if (length > cleartext_buffer.len)
                             return error.TlsUnsupportedFragmentedHandshakeMessage;
                         if (length > d.rest().len)
                             continue :outer; // handshake fragmented into multiple records

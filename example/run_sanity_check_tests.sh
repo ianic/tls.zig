@@ -6,8 +6,9 @@ cd $cwd
 
 zig build
 zig build test
+zig build test --release=fast
 zig build integration
-zig build -Doptimize=ReleaseSafe
+zig build --release=fast
 
 # clone tlsfuzzer repo if don't exists
 if [[ ! -d example/tlsfuzzer ]]; then
