@@ -121,10 +121,10 @@ pub fn run(gpa: std.mem.Allocator, io: Io, domain: []const u8, root_ca: tls.conf
     if (!only_fail) {
         std.debug.print("✔️ {s:<25} {s} {s:<40} {s:<20} {s:<25} {d:>5} {d:>5} {d:>5}\n", .{
             domain,
-            if (@intFromEnum(diagnostic.tls_version) == 0) "none" else @tagName(diagnostic.tls_version),
-            if (@intFromEnum(diagnostic.cipher_suite_tag) == 0) "none" else @tagName(diagnostic.cipher_suite_tag),
-            if (@intFromEnum(diagnostic.named_group) == 0) "none" else @tagName(diagnostic.named_group),
-            if (@intFromEnum(diagnostic.signature_scheme) == 0) "none" else @tagName(diagnostic.signature_scheme),
+            if (@backingInt(diagnostic.tls_version) == 0) "none" else @tagName(diagnostic.tls_version),
+            if (@backingInt(diagnostic.cipher_suite_tag) == 0) "none" else @tagName(diagnostic.cipher_suite_tag),
+            if (@backingInt(diagnostic.named_group) == 0) "none" else @tagName(diagnostic.named_group),
+            if (@backingInt(diagnostic.signature_scheme) == 0) "none" else @tagName(diagnostic.signature_scheme),
             diagnostic.max_client_record_len,
             diagnostic.max_server_record_len,
             diagnostic.max_server_cleartext_len,
