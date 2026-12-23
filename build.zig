@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
         "http_get_nonblock",
         "http_get_resumption",
         "http_get2",
+        "zurl",
 
         // "http_get_std",
         // "std_top_sites",
