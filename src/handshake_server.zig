@@ -390,10 +390,46 @@ pub const Handshake = struct {
         try hw.int(u16, ext_len); // extensions length
     }
 
-    fn readClientHello(h: *Self, supported_cipher_suites: []const CipherSuite, server_alpn_protocols: []const []const u8) !void {
-        var d = try Record.decoder(h.input);
+    // handshake type (1 byte) and message length (3 bytes)
+    const handshake_header_len = 4;
+
+    /// Reads client hello handshake message. Message can be fragmented into
+    /// multiple handshake records (RFC 8446 section 5.1). Fragments are joined
+    /// in `buf`; unfragmented message is decoded in place from the input.
+    /// Nothing but the input reader is changed until the whole message is read.
+    fn readClientHelloMessage(input: *Io.Reader, buf: *[max_cleartext_len]u8) !record.Decoder {
+        var d = try Record.decoder(input);
         if (d.payload.len > max_cleartext_len) return error.TlsRecordOverflow;
         try d.expectContentType(.handshake);
+        if (d.payload.len == 0) return error.TlsUnexpectedMessage;
+
+        var len = d.payload.len;
+        if (len >= handshake_header_len and
+            len >= handshake_header_len + @as(usize, mem.readInt(u24, d.payload[1..4], .big)))
+            return d; // message is in a single record
+
+        // Copy each fragment before reading the next record; the reader may
+        // reuse the memory of the record we got from it.
+        @memcpy(buf[0..len], d.payload);
+        while (true) {
+            if (len >= handshake_header_len) {
+                const message_len = handshake_header_len + @as(usize, mem.readInt(u24, buf[1..4], .big));
+                if (message_len > max_cleartext_len) return error.TlsRecordOverflow;
+                if (len >= message_len) break;
+            }
+            var next = try Record.decoder(input);
+            try next.expectContentType(.handshake);
+            if (next.payload.len == 0) return error.TlsUnexpectedMessage;
+            if (len + next.payload.len > max_cleartext_len) return error.TlsRecordOverflow;
+            @memcpy(buf[len..][0..next.payload.len], next.payload);
+            len += next.payload.len;
+        }
+        return .init(.handshake, buf[0..len]);
+    }
+
+    fn readClientHello(h: *Self, supported_cipher_suites: []const CipherSuite, server_alpn_protocols: []const []const u8) !void {
+        var hello_buf: [max_cleartext_len]u8 = undefined;
+        var d = try readClientHelloMessage(h.input, &hello_buf);
         h.transcript.update(d.payload);
 
         const handshake_type = try d.decode(proto.Handshake);
@@ -550,6 +586,110 @@ test "read client hello" {
     try testing.expectEqual(.x25519, h.named_group);
     try testing.expectEqualSlices(u8, &data13.client_random, &h.client_random);
     try testing.expectEqualSlices(u8, &data13.client_public_key, h.client_pub_key);
+}
+
+fn expectClientHello(h: *const Handshake) !void {
+    try testing.expectEqual(CipherSuite.AES_256_GCM_SHA384, h.cipher_suite);
+    try testing.expectEqual(.x25519, h.named_group);
+    try testing.expectEqualSlices(u8, &data13.client_random, &h.client_random);
+    try testing.expectEqualSlices(u8, &data13.client_public_key, h.client_pub_key);
+}
+
+test "read fragmented client hello" {
+    var buf: [6 * data13.client_hello.len]u8 = undefined;
+    // 1, 2 and 3 split the handshake header, 4 ends right after it
+    for ([_]usize{ 1, 2, 3, 4, 5, 64, 100, 247 }) |fragment_len| {
+        const records = testu.fragmentHandshakeRecord(&buf, &data13.client_hello, fragment_len);
+        try testing.expect(records.len > data13.client_hello.len); // more than one record
+
+        var reader: Io.Reader = .fixed(records);
+        var h: Handshake = .{
+            .input = &reader,
+            .output = undefined,
+        };
+        h.signature_scheme = .ecdsa_secp521r1_sha512;
+        try h.readClientHello(cipher_suites.tls13, &.{});
+        try expectClientHello(&h);
+        try testing.expectEqual(records.len, reader.seek);
+    }
+}
+
+/// Yields `data` through a reader with a small buffer, so each new record
+/// overwrites the memory of the previous one.
+const StreamReader = struct {
+    interface: Io.Reader,
+    data: []const u8,
+
+    fn init(buffer: []u8, data: []const u8) StreamReader {
+        return .{
+            .interface = .{
+                .vtable = &.{ .stream = stream },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+            .data = data,
+        };
+    }
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const self: *StreamReader = @fieldParentPtr("interface", r);
+        if (self.data.len == 0) return error.EndOfStream;
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        const n = @min(dest.len, self.data.len);
+        @memcpy(dest[0..n], self.data[0..n]);
+        w.advance(n);
+        self.data = self.data[n..];
+        return n;
+    }
+};
+
+test "read fragmented client hello from a reader that reuses its buffer" {
+    var buf: [6 * data13.client_hello.len]u8 = undefined;
+    var reader_buf: [record.header_len + 100]u8 = undefined;
+    for ([_]usize{ 1, 3, 4, 100 }) |fragment_len| {
+        const records = testu.fragmentHandshakeRecord(&buf, &data13.client_hello, fragment_len);
+        var stream = StreamReader.init(reader_buf[0 .. record.header_len + fragment_len], records);
+        var h: Handshake = .{
+            .input = &stream.interface,
+            .output = undefined,
+        };
+        h.signature_scheme = .ecdsa_secp521r1_sha512;
+        try h.readClientHello(cipher_suites.tls13, &.{});
+        try expectClientHello(&h);
+    }
+}
+
+test "read fragmented client hello errors" {
+    var buf: [6 * data13.client_hello.len]u8 = undefined;
+    const first_record_len = record.header_len + 10;
+    const records = testu.fragmentHandshakeRecord(&buf, &data13.client_hello, 10);
+
+    { // continuation is not a handshake record
+        var bad: [2 * first_record_len]u8 = undefined;
+        @memcpy(&bad, records[0..bad.len]);
+        bad[first_record_len] = @backingInt(proto.ContentType.application_data);
+        var reader: Io.Reader = .fixed(&bad);
+        var h: Handshake = .{ .input = &reader, .output = undefined };
+        try testing.expectError(error.TlsUnexpectedMessage, h.readClientHello(cipher_suites.tls13, &.{}));
+    }
+    { // empty continuation
+        const bad = records[0..first_record_len].* ++ record.header(.handshake, 0);
+        var reader: Io.Reader = .fixed(&bad);
+        var h: Handshake = .{ .input = &reader, .output = undefined };
+        try testing.expectError(error.TlsUnexpectedMessage, h.readClientHello(cipher_suites.tls13, &.{}));
+    }
+    { // message longer than the largest cleartext record
+        const bad = record.header(.handshake, 4) ++ [_]u8{ @backingInt(proto.Handshake.client_hello), 0xff, 0xff, 0xff };
+        var reader: Io.Reader = .fixed(&bad);
+        var h: Handshake = .{ .input = &reader, .output = undefined };
+        try testing.expectError(error.TlsRecordOverflow, h.readClientHello(cipher_suites.tls13, &.{}));
+    }
+    { // input ends before the whole message is read
+        var reader: Io.Reader = .fixed(records[0..first_record_len]);
+        var h: Handshake = .{ .input = &reader, .output = undefined };
+        try testing.expectError(error.EndOfStream, h.readClientHello(cipher_suites.tls13, &.{}));
+    }
 }
 
 test "make server hello" {
