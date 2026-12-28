@@ -394,8 +394,9 @@ pub const CertificateParser = struct {
                 h.pub_key_algo = parsed.pub_key_algo;
             } else {
                 // Verify intermediate certificate
-                if (!try verifyExtensions(parsed) or
-                    !try verifyNameConstraints(parsed_certs_buf[0], parsed))
+                const ext = try CertificateExtensions.parse(parsed);
+                if (!ext.validIntermediate() or
+                    !try ext.validNameConstraints(parsed_certs_buf[0]))
                     continue;
             }
             if (certs_count >= parsed_certs_buf.len) return error.TlsDecodeError;
@@ -413,281 +414,6 @@ pub const CertificateParser = struct {
         if (!try finder.find(parsed_certs_buf[0], 1))
             return error.CertificateIssuerNotFound;
     }
-
-    fn verifyNameConstraints(target: Certificate.Parsed, intermediate: Certificate.Parsed) !bool {
-        const GeneralNameTag = enum(u5) {
-            otherName = 0,
-            rfc822Name = 1,
-            dNSName = 2,
-            x400Address = 3,
-            directoryName = 4,
-            ediPartyName = 5,
-            uniformResourceIdentifier = 6,
-            iPAddress = 7,
-            registeredID = 8,
-            _,
-        };
-
-        const SanIterator = struct {
-            const Self = @This();
-            buffer: []const u8,
-            index: u32 = 0,
-            tag: ?GeneralNameTag,
-
-            fn init(subject_alt_name: []const u8, tag: ?GeneralNameTag) Self {
-                return .{
-                    .buffer = subject_alt_name,
-                    .tag = tag,
-                    .index = 0,
-                };
-            }
-
-            const Result = struct {
-                tag: GeneralNameTag,
-                value: []const u8,
-
-                fn match(tgt: Result, oth: Result) bool {
-                    assert(tgt.tag == oth.tag);
-                    return switch (tgt.tag) {
-                        .dNSName => (tgt.value.len >= oth.value.len) and
-                            mem.eql(u8, oth.value, tgt.value[tgt.value.len - oth.value.len ..]),
-                        .iPAddress => {
-                            // TODO ip v6
-                            const ip1 = tgt.value;
-                            const ip2 = oth.value;
-                            if (ip1.len == 4 and ip2.len >= 4) {
-                                const mask = if (ip2.len == 8) ip2[4..] else &[_]u8{ 255, 255, 255, 255 };
-                                for (0..4) |i| {
-                                    if (ip1[i] & mask[i] != ip2[i] & mask[i])
-                                        return false;
-                                }
-                                return true;
-                            }
-                            if (ip1.len == 16) {
-                                return mem.eql(u8, ip1, ip2);
-                            }
-                            return false;
-                        },
-                        else => unreachable,
-                    };
-                }
-            };
-
-            fn next(self: *Self) !?Result {
-                while (true) {
-                    if (self.index >= self.buffer.len) {
-                        return null;
-                    }
-                    var general_name = try der.Element.parse(self.buffer, self.index);
-                    if (general_name.identifier.tag == .sequence) {
-                        general_name = try der.Element.parse(self.buffer, general_name.slice.start);
-                    }
-                    self.index = general_name.slice.end;
-                    const tag: GeneralNameTag = @fromBackingInt(@intCast(@backingInt(general_name.identifier.tag)));
-                    if (tag == .dNSName or tag == .iPAddress) {
-                        if (self.tag == null or self.tag.? == tag) {
-                            const value = self.buffer[general_name.slice.start..general_name.slice.end];
-                            return .{
-                                .tag = tag,
-                                .value = value,
-                            };
-                        }
-                    }
-                }
-            }
-        };
-
-        const cert_bytes = intermediate.certificate.buffer[intermediate.certificate.index..];
-        const outer_extensions = try der.Element.parse(cert_bytes, intermediate.pub_key_slice.end);
-        if (outer_extensions.identifier.tag == .bitstring) {
-            const extensions = try der.Element.parse(cert_bytes, outer_extensions.slice.start);
-            var ext_i = extensions.slice.start;
-            while (ext_i < extensions.slice.end) {
-                const extension = try der.Element.parse(cert_bytes, ext_i);
-                ext_i = extension.slice.end;
-                const oid_elem = try der.Element.parse(cert_bytes, extension.slice.start);
-
-                const is_name_constrainst_extension = mem.eql(u8, cert_bytes[oid_elem.slice.start..oid_elem.slice.end], &.{ 0x55, 0x1D, 0x1E });
-                if (is_name_constrainst_extension) {
-                    const critical_elem = try der.Element.parse(cert_bytes, oid_elem.slice.end);
-                    const ext_bytes_elem = if (critical_elem.identifier.tag != .boolean)
-                        critical_elem
-                    else
-                        try der.Element.parse(cert_bytes, critical_elem.slice.end);
-                    if (ext_bytes_elem.identifier.tag == .octetstring) {
-                        const name_constraints = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
-                        if (name_constraints.identifier.tag == .sequence) {
-                            var nc_i = name_constraints.slice.start;
-                            while (nc_i < name_constraints.slice.end) {
-                                const subtrees = try der.Element.parse(cert_bytes, nc_i);
-                                nc_i = subtrees.slice.end;
-                                const subtrees_buf = cert_bytes[subtrees.slice.start..subtrees.slice.end];
-                                switch (@backingInt(subtrees.identifier)) {
-                                    // permitted subtree
-                                    0xa0 => {
-                                        var tgt_iter: SanIterator = .init(target.subjectAltName(), null);
-                                        while (try tgt_iter.next()) |tgt| {
-                                            var permitted_count: ?usize = null;
-                                            var per_iter: SanIterator = .init(subtrees_buf, tgt.tag);
-                                            while (try per_iter.next()) |per| {
-                                                permitted_count = permitted_count orelse 0;
-                                                if (tgt.match(per)) permitted_count = permitted_count.? + 1;
-                                            }
-                                            // If there is any permitted name constraint for that tag, it must match at least one.
-                                            if (permitted_count) |pc|
-                                                if (pc == 0) return false;
-                                        }
-                                    },
-                                    // excluded subtree
-                                    0xa1 => {
-                                        var tgt_iter: SanIterator = .init(target.subjectAltName(), null);
-                                        while (try tgt_iter.next()) |tgt| {
-                                            var exc_iter: SanIterator = .init(subtrees_buf, tgt.tag);
-                                            while (try exc_iter.next()) |exc| {
-                                                // Should not match any excluded name constraint.
-                                                if (tgt.match(exc))
-                                                    return false;
-                                            }
-                                        }
-                                    },
-                                    else => {},
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return true;
-    }
-
-    fn verifyExtensions(parsed: Certificate.Parsed) !bool {
-        const VerifyResult = struct {
-            basic_constraints: ?struct {
-                is_ca: bool = false,
-            } = null,
-            key_usage: ?packed struct(u8) {
-                crl_sign: bool = false,
-                encipher_only: bool = false,
-                cert_sign: bool = false,
-                key_agreement: bool = false,
-                data_encipherment: bool = false,
-                key_encipherment: bool = false,
-                content_commitment: bool = false,
-                digital_signature: bool = false,
-            } = null,
-            ext_key_usage: ?packed struct(u8) {
-                server_auth: bool = false,
-                client_auth: bool = false,
-                code_signing: bool = false,
-                email_protection: bool = false,
-                time_stamping: bool = false,
-                ocsp_signing: bool = false,
-                any: bool = false,
-                unknown: bool = false,
-            } = null,
-
-            fn valid(result: @This()) bool {
-                return (result.basic_constraints != null and result.basic_constraints.?.is_ca) and
-                    (result.key_usage != null and result.key_usage.?.cert_sign) and
-                    (result.ext_key_usage == null or result.ext_key_usage.?.server_auth);
-            }
-        };
-        var result: VerifyResult = .{};
-
-        const cert_bytes = parsed.certificate.buffer[parsed.certificate.index..];
-        const outer_extensions = try der.Element.parse(cert_bytes, parsed.pub_key_slice.end);
-        if (outer_extensions.identifier.tag == .bitstring) {
-            const extensions = try der.Element.parse(cert_bytes, outer_extensions.slice.start);
-            var ext_i = extensions.slice.start;
-            while (ext_i < extensions.slice.end) {
-                const extension = try der.Element.parse(cert_bytes, ext_i);
-                ext_i = extension.slice.end;
-                const oid_elem = try der.Element.parse(cert_bytes, extension.slice.start);
-
-                const ext_id = Certificate.parseExtensionId(cert_bytes, oid_elem) catch |err| switch (err) {
-                    error.CertificateHasUnrecognizedObjectId => continue,
-                    else => |e| return e,
-                };
-                const critical_elem = try der.Element.parse(cert_bytes, oid_elem.slice.end);
-                const ext_bytes_elem = if (critical_elem.identifier.tag != .boolean)
-                    critical_elem
-                else
-                    try der.Element.parse(cert_bytes, critical_elem.slice.end);
-                switch (ext_id) {
-                    .basic_constraints => {
-                        if (ext_bytes_elem.identifier.tag == .octetstring) {
-                            const syntax = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
-                            if (syntax.identifier.tag == .sequence and syntax.slice.end - syntax.slice.start > 0) {
-                                const val = try der.Element.parse(cert_bytes, syntax.slice.start);
-                                if (val.identifier.tag == .boolean and val.slice.end - val.slice.start >= 1) {
-                                    result.basic_constraints = .{
-                                        .is_ca = cert_bytes[val.slice.start..val.slice.end][0] == 0xff,
-                                    };
-                                }
-                            }
-                        }
-                    },
-                    .key_usage => {
-                        if (ext_bytes_elem.identifier.tag == .octetstring) {
-                            const key_usage = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
-                            if (key_usage.identifier.tag == .bitstring and key_usage.slice.end - key_usage.slice.start == 2) {
-                                result.key_usage = @bitCast(cert_bytes[key_usage.slice.start..][1]);
-                            }
-                        }
-                    },
-                    .ext_key_usage => {
-                        // If key usage extension is not empty it must include server_auth purpose
-                        if (ext_bytes_elem.identifier.tag == .octetstring) {
-                            const key_purpose_ids = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
-                            if (key_purpose_ids.identifier.tag == .sequence) {
-                                var kp_i = key_purpose_ids.slice.start;
-                                while (kp_i < key_purpose_ids.slice.end) {
-                                    const key_purpose_id = try der.Element.parse(cert_bytes, kp_i);
-                                    kp_i = key_purpose_id.slice.end;
-                                    if (key_purpose_id.identifier.tag == .object_identifier) {
-                                        const key_purpose = KeyPurpose.parse(cert_bytes, key_purpose_id);
-                                        result.ext_key_usage = result.ext_key_usage orelse .{};
-                                        result.ext_key_usage = @bitCast(@as(u8, 1) << @backingInt(key_purpose) | @backingInt(result.ext_key_usage.?));
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    else => continue,
-                }
-            }
-        }
-
-        return result.valid();
-    }
-
-    const KeyPurpose = enum(u3) {
-        server_auth,
-        client_auth,
-        code_signing,
-        email_protection,
-        time_stamping,
-        ocsp_signing,
-        any,
-        unknown,
-
-        pub const map = std.StaticStringMap(KeyPurpose).initComptime(.{
-            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 }, .server_auth },
-            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }, .client_auth },
-            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 }, .code_signing },
-            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04 }, .email_protection },
-            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 }, .time_stamping },
-            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 }, .ocsp_signing },
-            .{ &.{ 0x55, 0x1d, 0x25, 0x00 }, .any },
-        });
-
-        fn parse(bytes: []const u8, element: der.Element) KeyPurpose {
-            assert(element.identifier.tag == .object_identifier);
-            const oid_bytes = bytes[element.slice.start..element.slice.end];
-            return KeyPurpose.map.get(oid_bytes) orelse return .unknown;
-        }
-    };
 
     pub fn parseCertificateVerify(h: *CertificateParser, d: *record.Decoder) !void {
         h.signature_scheme = try d.decode(proto.SignatureScheme);
@@ -1066,7 +792,7 @@ test "bettertls test cases" {
     for (tests.value.suites.pathbuilding.?.testCases) |tc| {
         const test_id = tc.number();
         const actual = try testCertificates(root_ca, now_sec, tc.certificates, tc.hostname);
-        if (true or print_results) {
+        if (print_results) {
             const expected = tc.accept();
             std.debug.print("{} {} count: {}", .{ test_id, expected == actual, tc.certificates.len });
             if (actual != expected) std.debug.print(" FAILED {} {}", .{ expected, actual });
@@ -1076,7 +802,7 @@ test "bettertls test cases" {
     }
     for (tests.value.suites.nameconstraints.?.testCases) |tc| {
         const test_id = tc.number();
-        if (true or test_id == 8795 or test_id == 8796) continue;
+        if (test_id == 8795 or test_id == 8796) continue;
         const actual = try testCertificates(root_ca, now_sec, tc.certificates, tc.hostname);
         try testing.expect(actual == tc.accept());
     }
@@ -1113,3 +839,318 @@ fn testCertificates(root_ca: Certificate.Bundle, now_sec: u32, certificates: [][
     };
     return true;
 }
+
+const CertificateExtensions = struct {
+    basic_constraints: ?struct {
+        is_ca: bool = false,
+    } = null,
+    key_usage: ?packed struct(u8) {
+        crl_sign: bool = false,
+        encipher_only: bool = false,
+        cert_sign: bool = false,
+        key_agreement: bool = false,
+        data_encipherment: bool = false,
+        key_encipherment: bool = false,
+        content_commitment: bool = false,
+        digital_signature: bool = false,
+    } = null,
+    ext_key_usage: ?packed struct(u8) {
+        server_auth: bool = false,
+        client_auth: bool = false,
+        code_signing: bool = false,
+        email_protection: bool = false,
+        time_stamping: bool = false,
+        ocsp_signing: bool = false,
+        any: bool = false,
+        unknown: bool = false,
+    } = null,
+    name_constraints_buf: ?[]const u8 = null,
+
+    fn validIntermediate(result: @This()) bool {
+        return (result.basic_constraints != null and result.basic_constraints.?.is_ca) and
+            (result.key_usage != null and result.key_usage.?.cert_sign) and
+            // If key usage extension is not empty it must include server_auth purpose
+            (result.ext_key_usage == null or result.ext_key_usage.?.server_auth);
+    }
+
+    fn validNameConstraints(self: @This(), target: Certificate.Parsed) !bool {
+        const name_constraints = self.name_constraints_buf orelse return true;
+        var index: u32 = 0;
+        while (index < name_constraints.len) {
+            const subtrees = try der.Element.parse(name_constraints, index);
+            index = subtrees.slice.end;
+
+            const kind: NameConstraintType = @bitCast(@backingInt(subtrees.identifier));
+            var tgt_iter: NamesIterator = .init(target.subjectAltName(), null);
+            while (try tgt_iter.next()) |tgt| {
+                var iter: NamesIterator = .init(name_constraints[subtrees.slice.start..subtrees.slice.end], tgt.tag);
+                switch (kind) {
+                    .permitted => {
+                        var permitted_count: ?usize = null;
+                        while (try iter.next()) |per| {
+                            permitted_count = permitted_count orelse 0;
+                            if (tgt.match(per)) permitted_count = permitted_count.? + 1;
+                        }
+                        // If there is any permitted name constraint for that tag, it must match at least one.
+                        if (permitted_count) |pc|
+                            if (pc == 0) return false;
+                    },
+                    .excluded => {
+                        while (try iter.next()) |exc| {
+                            // Should not match any excluded name constraint.
+                            if (tgt.match(exc))
+                                return false;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        return true;
+    }
+
+    const NameConstraintType = enum(u8) {
+        permitted = 0xa0,
+        excluded = 0xa1,
+        _,
+    };
+
+    const GeneralNameTag = enum(u5) {
+        otherName = 0,
+        rfc822Name = 1,
+        dNSName = 2,
+        x400Address = 3,
+        directoryName = 4,
+        ediPartyName = 5,
+        uniformResourceIdentifier = 6,
+        iPAddress = 7,
+        registeredID = 8,
+        _,
+    };
+
+    const NamesIterator = struct {
+        const Self = @This();
+        buffer: []const u8,
+        index: u32 = 0,
+        tag: ?GeneralNameTag,
+
+        fn init(subject_alt_name: []const u8, tag: ?GeneralNameTag) Self {
+            return .{
+                .buffer = subject_alt_name,
+                .tag = tag,
+                .index = 0,
+            };
+        }
+
+        const Result = struct {
+            tag: GeneralNameTag,
+            value: []const u8,
+
+            fn match(tgt: Result, oth: Result) bool {
+                assert(tgt.tag == oth.tag);
+                return switch (tgt.tag) {
+                    .dNSName => (tgt.value.len >= oth.value.len) and
+                        mem.eql(u8, oth.value, tgt.value[tgt.value.len - oth.value.len ..]),
+                    .iPAddress => {
+                        // TODO ip v6
+                        const ip1 = tgt.value;
+                        const ip2 = oth.value;
+                        if (ip1.len == 4 and ip2.len >= 4) {
+                            const mask = if (ip2.len == 8) ip2[4..] else &[_]u8{ 255, 255, 255, 255 };
+                            for (0..4) |i| {
+                                if (ip1[i] & mask[i] != ip2[i] & mask[i])
+                                    return false;
+                            }
+                            return true;
+                        }
+                        if (ip1.len == 16) {
+                            return mem.eql(u8, ip1, ip2);
+                        }
+                        return false;
+                    },
+                    else => unreachable,
+                };
+            }
+        };
+
+        fn next(self: *Self) !?Result {
+            while (true) {
+                if (self.index >= self.buffer.len) {
+                    return null;
+                }
+                var general_name = try der.Element.parse(self.buffer, self.index);
+                if (general_name.identifier.tag == .sequence) {
+                    general_name = try der.Element.parse(self.buffer, general_name.slice.start);
+                }
+                self.index = general_name.slice.end;
+                const tag: GeneralNameTag = @fromBackingInt(@intCast(@backingInt(general_name.identifier.tag)));
+                if (tag == .dNSName or tag == .iPAddress) {
+                    if (self.tag == null or self.tag.? == tag) {
+                        const value = self.buffer[general_name.slice.start..general_name.slice.end];
+                        return .{
+                            .tag = tag,
+                            .value = value,
+                        };
+                    }
+                }
+            }
+        }
+    };
+
+    fn parse(parsed: Certificate.Parsed) !CertificateExtensions {
+        var result: CertificateExtensions = .{};
+
+        const cert_bytes = parsed.certificate.buffer[parsed.certificate.index..];
+        const outer_extensions = try der.Element.parse(cert_bytes, parsed.pub_key_slice.end);
+        if (outer_extensions.identifier.tag == .bitstring) {
+            const extensions = try der.Element.parse(cert_bytes, outer_extensions.slice.start);
+            var ext_i = extensions.slice.start;
+            while (ext_i < extensions.slice.end) {
+                const extension = try der.Element.parse(cert_bytes, ext_i);
+                ext_i = extension.slice.end;
+                const oid_elem = try der.Element.parse(cert_bytes, extension.slice.start);
+
+                const ext_id = parseEnum(ExtensionId, cert_bytes, oid_elem) catch |err| switch (err) {
+                    error.CertificateHasUnrecognizedObjectId => continue,
+                    else => |e| return e,
+                };
+                const critical_elem = try der.Element.parse(cert_bytes, oid_elem.slice.end);
+                const ext_bytes_elem = if (critical_elem.identifier.tag != .boolean)
+                    critical_elem
+                else
+                    try der.Element.parse(cert_bytes, critical_elem.slice.end);
+                switch (ext_id) {
+                    .basic_constraints => {
+                        if (ext_bytes_elem.identifier.tag == .octetstring) {
+                            const syntax = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+                            if (syntax.identifier.tag == .sequence and syntax.slice.end - syntax.slice.start > 0) {
+                                const val = try der.Element.parse(cert_bytes, syntax.slice.start);
+                                if (val.identifier.tag == .boolean and val.slice.end - val.slice.start >= 1) {
+                                    result.basic_constraints = .{
+                                        .is_ca = cert_bytes[val.slice.start..val.slice.end][0] == 0xff,
+                                    };
+                                }
+                            }
+                        }
+                    },
+                    .key_usage => {
+                        if (ext_bytes_elem.identifier.tag == .octetstring) {
+                            const key_usage = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+                            if (key_usage.identifier.tag == .bitstring and key_usage.slice.end - key_usage.slice.start == 2) {
+                                result.key_usage = @bitCast(cert_bytes[key_usage.slice.start..][1]);
+                            }
+                        }
+                    },
+                    .ext_key_usage => {
+                        if (ext_bytes_elem.identifier.tag == .octetstring) {
+                            const key_purpose_ids = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+                            if (key_purpose_ids.identifier.tag == .sequence) {
+                                var kp_i = key_purpose_ids.slice.start;
+                                while (kp_i < key_purpose_ids.slice.end) {
+                                    const key_purpose_id = try der.Element.parse(cert_bytes, kp_i);
+                                    kp_i = key_purpose_id.slice.end;
+                                    if (key_purpose_id.identifier.tag == .object_identifier) {
+                                        const key_purpose = try parseEnum(KeyPurpose, cert_bytes, key_purpose_id);
+                                        result.ext_key_usage = result.ext_key_usage orelse .{};
+                                        result.ext_key_usage = @bitCast(@as(u8, 1) << @backingInt(key_purpose) | @backingInt(result.ext_key_usage.?));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .name_constraints => {
+                        if (ext_bytes_elem.identifier.tag == .octetstring) {
+                            const name_constraints = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+                            if (name_constraints.identifier.tag == .sequence) {
+                                result.name_constraints_buf = cert_bytes[name_constraints.slice.start..name_constraints.slice.end];
+                            }
+                        }
+                    },
+                    else => continue,
+                }
+            }
+        }
+
+        return result;
+    }
+
+    const KeyPurpose = enum(u3) {
+        server_auth,
+        client_auth,
+        code_signing,
+        email_protection,
+        time_stamping,
+        ocsp_signing,
+        any,
+        unknown,
+
+        pub const map = std.StaticStringMap(KeyPurpose).initComptime(.{
+            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 }, .server_auth },
+            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }, .client_auth },
+            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03 }, .code_signing },
+            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04 }, .email_protection },
+            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08 }, .time_stamping },
+            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 }, .ocsp_signing },
+            .{ &.{ 0x55, 0x1d, 0x25, 0x00 }, .any },
+        });
+    };
+
+    const ParseEnumError = error{ CertificateFieldHasWrongDataType, CertificateHasUnrecognizedObjectId };
+
+    fn parseEnum(comptime E: type, bytes: []const u8, element: der.Element) ParseEnumError!E {
+        if (element.identifier.tag != .object_identifier)
+            return error.CertificateFieldHasWrongDataType;
+        const oid_bytes = bytes[element.slice.start..element.slice.end];
+        return E.map.get(oid_bytes) orelse return error.CertificateHasUnrecognizedObjectId;
+    }
+
+    // moved from Certificate to add name constraints
+    const ExtensionId = enum {
+        subject_key_identifier,
+        key_usage,
+        private_key_usage_period,
+        subject_alt_name,
+        issuer_alt_name,
+        basic_constraints,
+        crl_number,
+        certificate_policies,
+        authority_key_identifier,
+        msCertsrvCAVersion,
+        commonName,
+        ext_key_usage,
+        crl_distribution_points,
+        info_access,
+        entrustVersInfo,
+        enroll_certtype,
+        pe_logotype,
+        netscape_cert_type,
+        netscape_comment,
+        name_constraints,
+
+        pub const map = std.StaticStringMap(ExtensionId).initComptime(.{
+            .{ &.{ 0x55, 0x04, 0x03 }, .commonName },
+            .{ &.{ 0x55, 0x1D, 0x01 }, .authority_key_identifier },
+            .{ &.{ 0x55, 0x1D, 0x07 }, .subject_alt_name },
+            .{ &.{ 0x55, 0x1D, 0x0E }, .subject_key_identifier },
+            .{ &.{ 0x55, 0x1D, 0x0F }, .key_usage },
+            .{ &.{ 0x55, 0x1D, 0x0A }, .basic_constraints },
+            .{ &.{ 0x55, 0x1D, 0x10 }, .private_key_usage_period },
+            .{ &.{ 0x55, 0x1D, 0x11 }, .subject_alt_name },
+            .{ &.{ 0x55, 0x1D, 0x12 }, .issuer_alt_name },
+            .{ &.{ 0x55, 0x1D, 0x13 }, .basic_constraints },
+            .{ &.{ 0x55, 0x1D, 0x14 }, .crl_number },
+            .{ &.{ 0x55, 0x1D, 0x1E }, .name_constraints },
+            .{ &.{ 0x55, 0x1D, 0x1F }, .crl_distribution_points },
+            .{ &.{ 0x55, 0x1D, 0x20 }, .certificate_policies },
+            .{ &.{ 0x55, 0x1D, 0x23 }, .authority_key_identifier },
+            .{ &.{ 0x55, 0x1D, 0x25 }, .ext_key_usage },
+            .{ &.{ 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x15, 0x01 }, .msCertsrvCAVersion },
+            .{ &.{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01 }, .info_access },
+            .{ &.{ 0x2A, 0x86, 0x48, 0x86, 0xF6, 0x7D, 0x07, 0x41, 0x00 }, .entrustVersInfo },
+            .{ &.{ 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x14, 0x02 }, .enroll_certtype },
+            .{ &.{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x0c }, .pe_logotype },
+            .{ &.{ 0x60, 0x86, 0x48, 0x01, 0x86, 0xf8, 0x42, 0x01, 0x01 }, .netscape_cert_type },
+            .{ &.{ 0x60, 0x86, 0x48, 0x01, 0x86, 0xf8, 0x42, 0x01, 0x0d }, .netscape_comment },
+        });
+    };
+};
