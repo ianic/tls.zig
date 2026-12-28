@@ -999,6 +999,9 @@ const CertificateExtensions = struct {
 
     fn parse(parsed: Certificate.Parsed) !CertificateExtensions {
         var result: CertificateExtensions = .{};
+        if (parsed.version == .v1 or
+            parsed.pub_key_slice.end >= parsed.message_slice.end)
+            return result;
 
         const cert_bytes = parsed.certificate.buffer[parsed.certificate.index..];
         const outer_extensions = try der.Element.parse(cert_bytes, parsed.pub_key_slice.end);
