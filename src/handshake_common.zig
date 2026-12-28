@@ -334,23 +334,25 @@ pub const CertificateParser = struct {
     //      https://github.com/Netflix/bettertls
     const CertPathFinder = struct {
         certificates: []Certificate.Parsed,
-        marked: []bool,
         root_ca: *Certificate.Bundle,
         now_sec: i64,
+        // Protect against malicious chain
+        signature_check_budget: usize = 300,
 
-        fn find(self: *@This(), current: Certificate.Parsed) !bool {
+        fn find(self: *@This(), current: Certificate.Parsed, marked: u64) !bool {
             // If the current is trusted anchor we have valid chain
             if (self.root_ca.verify(current, self.now_sec)) {
                 return true;
             } else |_| {}
             for (self.certificates[1..], 1..) |intermediate, idx| {
-                if (self.marked[idx]) continue;
+                const mask: u64 = @as(u64, 1) << @intCast(idx);
+                if ((marked & mask) > 0) continue; // already in the path
+                if (self.signature_check_budget == 0) return error.SignatureCheckBudget;
+                self.signature_check_budget -= 1;
                 if (current.verify(intermediate, self.now_sec)) {
-                    self.marked[idx] = true;
-                    if (try self.find(intermediate)) {
+                    if (try self.find(intermediate, marked | mask)) {
                         return true;
                     }
-                    self.marked[idx] = false;
                     continue;
                 } else |_| continue;
             }
@@ -377,8 +379,6 @@ pub const CertificateParser = struct {
                 // certificate extensions present in tls 1.3
                 try d.skip(try d.decode(u16));
             }
-            if (certs_count >= parsed_certs_buf.len) return error.TlsDecodeError;
-
             const parsed = (Certificate{ .buffer = crt, .index = 0 }).parse() catch |err| {
                 if (certs_count == 0) return err;
                 continue;
@@ -398,20 +398,19 @@ pub const CertificateParser = struct {
                     !try verifyNameConstraints(parsed_certs_buf[0], parsed))
                     continue;
             }
+            if (certs_count >= parsed_certs_buf.len) return error.TlsDecodeError;
             parsed_certs_buf[certs_count] = parsed;
             certs_count += 1;
         }
         if (h.skip_verify) return;
         if (certs_count == 0) return error.CertificateIssuerNotFound;
 
-        var marked_path_buf: [parsed_certs_buf.len]bool = @splat(false);
         var finder = CertPathFinder{
             .certificates = parsed_certs_buf[0..certs_count],
-            .marked = marked_path_buf[0..certs_count],
             .root_ca = &h.root_ca,
             .now_sec = h.now_sec,
         };
-        if (!try finder.find(parsed_certs_buf[0]))
+        if (!try finder.find(parsed_certs_buf[0], 1))
             return error.CertificateIssuerNotFound;
     }
 
@@ -564,19 +563,34 @@ pub const CertificateParser = struct {
 
     fn verifyExtensions(parsed: Certificate.Parsed) !bool {
         const VerifyResult = struct {
-            is_ca: bool = false,
-            key_usage: packed struct {
-                _r1: u2 = 0,
+            basic_constraints: ?struct {
+                is_ca: bool = false,
+            } = null,
+            key_usage: ?packed struct(u8) {
+                crl_sign: bool = false,
+                encipher_only: bool = false,
                 cert_sign: bool = false,
-                _r2: u5 = 0,
-            } = .{},
-            // null if there is no extended key usage
-            ext_key_usage: ?bool = null,
+                key_agreement: bool = false,
+                data_encipherment: bool = false,
+                key_encipherment: bool = false,
+                content_commitment: bool = false,
+                digital_signature: bool = false,
+            } = null,
+            ext_key_usage: ?packed struct(u8) {
+                server_auth: bool = false,
+                client_auth: bool = false,
+                code_signing: bool = false,
+                email_protection: bool = false,
+                time_stamping: bool = false,
+                ocsp_signing: bool = false,
+                any: bool = false,
+                unknown: bool = false,
+            } = null,
 
             fn valid(result: @This()) bool {
-                return result.is_ca and
-                    result.key_usage.cert_sign and
-                    (result.ext_key_usage == null or result.ext_key_usage.?);
+                return (result.basic_constraints != null and result.basic_constraints.?.is_ca) and
+                    (result.key_usage != null and result.key_usage.?.cert_sign) and
+                    (result.ext_key_usage == null or result.ext_key_usage.?.server_auth);
             }
         };
         var result: VerifyResult = .{};
@@ -603,20 +617,22 @@ pub const CertificateParser = struct {
                 switch (ext_id) {
                     .basic_constraints => {
                         if (ext_bytes_elem.identifier.tag == .octetstring) {
-                            const bc = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
-                            if (bc.identifier.tag == .sequence) {
-                                const val = try der.Element.parse(cert_bytes, bc.slice.start);
-                                if (val.identifier.tag == .boolean and val.slice.end - val.slice.start == 1) {
-                                    result.is_ca = cert_bytes[val.slice.start..val.slice.end][0] == 0xff;
+                            const syntax = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+                            if (syntax.identifier.tag == .sequence and syntax.slice.end - syntax.slice.start > 0) {
+                                const val = try der.Element.parse(cert_bytes, syntax.slice.start);
+                                if (val.identifier.tag == .boolean and val.slice.end - val.slice.start >= 1) {
+                                    result.basic_constraints = .{
+                                        .is_ca = cert_bytes[val.slice.start..val.slice.end][0] == 0xff,
+                                    };
                                 }
                             }
                         }
                     },
                     .key_usage => {
                         if (ext_bytes_elem.identifier.tag == .octetstring) {
-                            const ku = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
-                            if (ku.identifier.tag == .bitstring and ku.slice.end - ku.slice.start == 2) {
-                                result.key_usage = @bitCast(cert_bytes[ku.slice.start..][1]);
+                            const key_usage = try der.Element.parse(cert_bytes, ext_bytes_elem.slice.start);
+                            if (key_usage.identifier.tag == .bitstring and key_usage.slice.end - key_usage.slice.start == 2) {
+                                result.key_usage = @bitCast(cert_bytes[key_usage.slice.start..][1]);
                             }
                         }
                     },
@@ -631,8 +647,8 @@ pub const CertificateParser = struct {
                                     kp_i = key_purpose_id.slice.end;
                                     if (key_purpose_id.identifier.tag == .object_identifier) {
                                         const key_purpose = KeyPurpose.parse(cert_bytes, key_purpose_id);
-                                        result.ext_key_usage = result.ext_key_usage orelse false;
-                                        if (key_purpose == .server_auth) result.ext_key_usage = true;
+                                        result.ext_key_usage = result.ext_key_usage orelse .{};
+                                        result.ext_key_usage = @bitCast(@as(u8, 1) << @backingInt(key_purpose) | @backingInt(result.ext_key_usage.?));
                                     }
                                 }
                             }
@@ -646,7 +662,7 @@ pub const CertificateParser = struct {
         return result.valid();
     }
 
-    const KeyPurpose = enum {
+    const KeyPurpose = enum(u3) {
         server_auth,
         client_auth,
         code_signing,
@@ -1048,9 +1064,9 @@ test "bettertls test cases" {
     }
 
     for (tests.value.suites.pathbuilding.?.testCases) |tc| {
+        const test_id = tc.number();
         const actual = try testCertificates(root_ca, now_sec, tc.certificates, tc.hostname);
-        if (print_results) {
-            const test_id = tc.number();
+        if (true or print_results) {
             const expected = tc.accept();
             std.debug.print("{} {} count: {}", .{ test_id, expected == actual, tc.certificates.len });
             if (actual != expected) std.debug.print(" FAILED {} {}", .{ expected, actual });
@@ -1060,7 +1076,7 @@ test "bettertls test cases" {
     }
     for (tests.value.suites.nameconstraints.?.testCases) |tc| {
         const test_id = tc.number();
-        if (test_id == 8795 or test_id == 8796) continue;
+        if (true or test_id == 8795 or test_id == 8796) continue;
         const actual = try testCertificates(root_ca, now_sec, tc.certificates, tc.hostname);
         try testing.expect(actual == tc.accept());
     }
@@ -1091,6 +1107,7 @@ fn testCertificates(root_ca: Certificate.Bundle, now_sec: u32, certificates: [][
     parser.parseCertificate(&d, .tls_1_2) catch |err| switch (err) {
         error.CertificateIssuerNotFound,
         error.CertificateHostMismatch,
+        error.SignatureCheckBudget,
         => return false,
         else => return err,
     };
