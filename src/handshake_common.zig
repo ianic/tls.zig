@@ -331,13 +331,13 @@ pub const CertificateParser = struct {
 
     // Finds path through certificates from target to the trusted anchor
     // Ref: https://medium.com/@sleevi_/path-building-vs-path-verifying-the-chain-of-pain-9fbab861d7d6
-    //      https://github.com/Netflix/bettertls
+    // https://github.com/Netflix/bettertls
     const CertPathFinder = struct {
         certificates: []Certificate.Parsed,
         root_ca: *Certificate.Bundle,
         now_sec: i64,
         // Protect against malicious chain
-        signature_check_budget: usize = 300,
+        signature_check_budget: usize = 100,
 
         fn find(self: *@This(), current: Certificate.Parsed, marked: u64) !bool {
             // If the current is trusted anchor we have valid chain
@@ -348,13 +348,19 @@ pub const CertificateParser = struct {
                 const mask: u64 = @as(u64, 1) << @intCast(idx);
                 if ((marked & mask) > 0) continue; // already in the path
                 if (self.signature_check_budget == 0) return error.SignatureCheckBudget;
-                self.signature_check_budget -= 1;
                 if (current.verify(intermediate, self.now_sec)) {
+                    self.signature_check_budget -= 1;
                     if (try self.find(intermediate, marked | mask)) {
                         return true;
                     }
-                    continue;
-                } else |_| continue;
+                } else |err| switch (err) {
+                    // verify exists before signature check
+                    error.CertificateIssuerMismatch,
+                    error.CertificateNotYetValid,
+                    error.CertificateExpired,
+                    => {},
+                    else => self.signature_check_budget -= 1,
+                }
             }
             return false;
         }
