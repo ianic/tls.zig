@@ -318,7 +318,7 @@ pub const CertificateParser = struct {
     pub_key_buf: [1038]u8 = undefined,
     pub_key: []const u8 = undefined,
 
-    signature_scheme: proto.SignatureScheme = @fromBackingInt(@intCast(0)),
+    signature_scheme: proto.SignatureScheme = @fromBackingInt(0),
     signature_buf: [1024]u8 = undefined,
     signature: []const u8 = undefined,
 
@@ -624,7 +624,7 @@ test "CertificateBuilder.makeCertificateVerify ed25519" {
     // Bundle is unused by makeCertificateVerify (it only signs the
     // transcript with cert_key_pair.key), so an empty one is fine here.
     var cert_key_pair = CertKeyPair{
-        .bundle = .{ .map = .{}, .bytes = .empty },
+        .bundle = .empty,
         .key = try PrivateKey.parsePem(@embedFile("testdata/ed25519_private_key.pem")),
     };
     var transcript = Transcript{};
@@ -663,7 +663,7 @@ fn testCertificateVerify(
     // transcript with cert_key_pair.key), so an empty one is fine here.
     const key = try PrivateKey.parsePem(key_pem);
     var cert_key_pair = CertKeyPair{
-        .bundle = .{ .map = .{}, .bytes = .empty },
+        .bundle = .empty,
         .key = key,
         // The ecdsa branch signs with this cached pair, not with `key`.
         .ecdsa_key_pair = try CertKeyPair.EcdsaKeyPair.init(key),
@@ -850,7 +850,7 @@ const CertificateExtensions = struct {
     basic_constraints: ?struct {
         is_ca: bool = false,
     } = null,
-    key_usage: ?packed struct(u8) {
+    key_usage: ?bitpack struct(u8) {
         crl_sign: bool = false,
         encipher_only: bool = false,
         cert_sign: bool = false,
@@ -860,7 +860,7 @@ const CertificateExtensions = struct {
         content_commitment: bool = false,
         digital_signature: bool = false,
     } = null,
-    ext_key_usage: ?packed struct(u8) {
+    ext_key_usage: ?bitpack struct(u8) {
         server_auth: bool = false,
         client_auth: bool = false,
         code_signing: bool = false,
@@ -1061,7 +1061,7 @@ const CertificateExtensions = struct {
                                     if (key_purpose_id.identifier.tag == .object_identifier) {
                                         const key_purpose = try parseEnum(KeyPurpose, cert_bytes, key_purpose_id);
                                         result.ext_key_usage = result.ext_key_usage orelse .{};
-                                        result.ext_key_usage = @bitCast(@as(u8, 1) << @backingInt(key_purpose) | @backingInt(result.ext_key_usage.?));
+                                        result.ext_key_usage = @bitCast((@as(u8, 1) << @backingInt(key_purpose)) | @backingInt(result.ext_key_usage.?));  
                                     }
                                 }
                             }

@@ -1596,13 +1596,14 @@ test "Connection: concurrent reader and writer" {
 
 test "Connection: boundary EOF races close" {
     if (builtin.single_threaded) return error.SkipZigTest;
+    const atomicBool = std.atomic.Value(bool);
 
     const Tasks = struct {
-        fn wait(go: *const bool) void {
-            while (!@atomicLoad(bool, go, .acquire)) std.atomic.spinLoopHint();
+        fn wait(go: *const atomicBool) void {
+            while (!go.load(.acquire)) std.atomic.spinLoopHint();
         }
 
-        fn reader(c: *Connection, go: *const bool, err: *?Connection.ReadError) void {
+        fn reader(c: *Connection, go: *const atomicBool, err: *?Connection.ReadError) void {
             wait(go);
             _ = c.next() catch |e| {
                 err.* = e;
@@ -1610,7 +1611,7 @@ test "Connection: boundary EOF races close" {
             };
         }
 
-        fn writer(c: *Connection, go: *const bool, err: *?Connection.WriteError) void {
+        fn writer(c: *Connection, go: *const atomicBool, err: *?Connection.WriteError) void {
             wait(go);
             c.close() catch |e| {
                 err.* = e;
@@ -1629,13 +1630,13 @@ test "Connection: boundary EOF races close" {
         var out_buf: [64]u8 = undefined;
         var output: Io.Writer = .fixed(&out_buf);
         var conn: Connection = .{ .input = &input.interface, .output = &output, .cipher = pair[0] };
-        var go = false;
+        var go: atomicBool = .init(false);
         var read_err: ?Connection.ReadError = null;
         var write_err: ?Connection.WriteError = null;
 
         const rt = try std.Thread.spawn(.{}, Tasks.reader, .{ &conn, &go, &read_err });
         const wt = try std.Thread.spawn(.{}, Tasks.writer, .{ &conn, &go, &write_err });
-        @atomicStore(bool, &go, true, .release);
+        go.store(true, .release);
         rt.join();
         wt.join();
 

@@ -124,7 +124,7 @@ fn readHttpResponse(gpa: Allocator, rdr: *std.Io.Reader) !void {
                 if (cp.chunk_len == 0) break; // last chunk
                 body_bytes += cp.chunk_len;
                 chunks_count += 1;
-                const chunk_body = try rdr.readAlloc(gpa, cp.chunk_len);
+                const chunk_body = try rdr.readAllocAll(gpa, cp.chunk_len);
                 defer gpa.free(chunk_body);
 
                 if (cp.chunk_len >= 7)
@@ -137,7 +137,7 @@ fn readHttpResponse(gpa: Allocator, rdr: *std.Io.Reader) !void {
         std.debug.print("chunked in {} chunks {} bytes\n", .{ chunks_count, body_bytes });
     } else if (content_length) |ct| {
         if (ct > 0) {
-            const body = try rdr.readAlloc(gpa, ct);
+            const body = try rdr.readAllocAll(gpa, ct);
             defer gpa.free(body);
         }
     } else {
