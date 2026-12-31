@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
 
 declare -a single=(
-    "test-tls13-zero-length-data.py
-     -x 'zero-len app data with large padding interleaved in handshake'
-     -x 'zero-len app data with padding interleaved in handshake'
-     -x 'zero-length app data interleaved in handshake'
-    "
+    "test-tls13-zero-length-data.py"
 )
 
 declare -a tests=(
@@ -34,11 +30,7 @@ declare -a tests=(
         -x 'padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 131072'
     "
 
-    # those three require unexpected_message alert but we are returning decode_error which is just fine, expect to fail
-    "test-tls13-zero-length-data.py
-        -x 'zero-len app data with large padding interleaved in handshake'
-        -x 'zero-len app data with padding interleaved in handshake'
-        -x 'zero-length app data interleaved in handshake'"
+    "test-tls13-zero-length-data.py"
 
     "test-tls13-zero-content-type.py"
     "test-tls13-unencrypted-alert.py"

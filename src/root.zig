@@ -215,6 +215,60 @@ test "nonblock handshake and connection" {
     }
 }
 
+test "nonblock handshake with fragmented client hello" {
+    const testing = @import("std").testing;
+    const testu = @import("testu.zig");
+    const rng_impl: std.Random.IoSource = .{ .io = testing.io };
+    const rng = rng_impl.interface();
+
+    var sc_buf: [max_ciphertext_record_len]u8 = undefined;
+    var cs_buf: [max_ciphertext_record_len]u8 = undefined;
+    var hello_buf: [16 * 1024]u8 = undefined;
+
+    for ([_]usize{ 1, 3, 4, 5, 100 }) |fragment_len| {
+        var cli = nonblock.Client.init(.{
+            .rng = rng,
+            .root_ca = .empty,
+            .host = &.{},
+            .insecure_skip_verify = true,
+            .now = .zero,
+        });
+        var srv = nonblock.Server.init(.{
+            .rng = rng,
+            .auth = null,
+            .now = .zero,
+        });
+
+        // client hello, split into multiple handshake records
+        var cr = try cli.run(&sc_buf, &cs_buf);
+        const hello = testu.fragmentHandshakeRecord(&hello_buf, cs_buf[0..cr.send_pos], fragment_len);
+        try testing.expect(hello.len > cr.send_pos);
+
+        { // short read, partial buffer received
+            for (0..hello.len) |i| {
+                const sr = try srv.run(hello[0..i], &sc_buf);
+                try testing.expectEqual(0, sr.recv_pos);
+                try testing.expectEqual(0, sr.send_pos);
+            }
+        }
+
+        // server parses fragmented client hello and writes server flight
+        var sr = try srv.run(hello, &sc_buf);
+        try testing.expectEqual(hello.len, sr.recv_pos);
+        try testing.expect(sr.send.len > 0);
+        try testing.expect(!srv.done());
+
+        // client finishes the handshake; server verifies client finished which
+        // covers transcript of the reassembled client hello
+        cr = try cli.run(sc_buf[0..sr.send_pos], &cs_buf);
+        try testing.expect(cli.done());
+        sr = try srv.run(cs_buf[0..cr.send_pos], &sc_buf);
+        try testing.expectEqual(cr.send_pos, sr.recv_pos);
+        try testing.expect(srv.done());
+        try testing.expect(srv.cipher() != null);
+    }
+}
+
 test "ALPN negotiation: h2 selected" {
     const testing = @import("std").testing;
     const rng_impl: std.Random.IoSource = .{ .io = testing.io };

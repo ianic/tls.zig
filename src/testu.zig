@@ -19,6 +19,23 @@ pub fn bufPrint(var_name: []const u8, buf: []const u8) void {
     std.debug.print("\"\n", .{});
 }
 
+/// Re-frames the handshake record `handshake_record` (header and payload) into
+/// `out` as a sequence of handshake records with at most `fragment_len` bytes
+/// of payload each. Returns the used part of `out`.
+pub fn fragmentHandshakeRecord(out: []u8, handshake_record: []const u8, fragment_len: usize) []u8 {
+    const record = @import("record.zig");
+    var rest = handshake_record[record.header_len..];
+    var pos: usize = 0;
+    while (rest.len > 0) {
+        const n = @min(fragment_len, rest.len);
+        out[pos..][0..record.header_len].* = record.header(.handshake, n);
+        @memcpy(out[pos + record.header_len ..][0..n], rest[0..n]);
+        pos += record.header_len + n;
+        rest = rest[n..];
+    }
+    return out[0..pos];
+}
+
 const random_instance = std.Random{ .ptr = undefined, .fillFn = randomFillFn };
 var random_seed: u8 = 0;
 
